@@ -52,16 +52,36 @@ the key, the script behaves exactly as before (Ollama only).
 
 ## Before every run
 
-Chrome must be launched with remote debugging enabled, and you must be
-logged into Simplex in that Chrome window - the script attaches to your
-already-logged-in session rather than logging in itself.
+Nothing to start by hand. When a tool needs Simplex, it checks for a
+Chrome with remote debugging on port 9222:
 
-```powershell
-chrome.exe --remote-debugging-port=9222 --user-data-dir="%TEMP%\ChromeDebug"
-```
+- **Already open** (e.g. started from an old "Chrome Debug" shortcut):
+  it is used as-is.
+- **Not open:** the tool opens Chrome itself on
+  `https://i9simplex.simplilearn.com`, using its own profile at
+  `%LOCALAPPDATA%\CID_Automation\ChromeProfile`, and asks you to log
+  in and press ENTER. The login is remembered in that profile, so later
+  runs usually only need ENTER. Keep that Chrome window open while the
+  tool runs.
 
-Then log into `https://i9simplex.simplilearn.com` in that window and
-leave it open.
+## How Skills Covered / Course Overview are generated
+
+The TOC is sent to Ollama together with each lesson's share of the
+course and a list of the TOC's own key terms. Every reply is checked
+against:
+
+- **CID standards (must pass):** exactly 5 skills, 2-8 words each, no
+  duplicates, not copied verbatim from the TOC, no single minor topic
+  promoted to a skill, overview 300-350 characters, no "This course..."
+  phrasing.
+- **TOC match (target 90%+):** the share of subject words in the
+  skills and overview that actually appear in the TOC, and every lesson
+  with 15%+ of the course reflected. Words the TOC never mentions are
+  sent back to the model to replace.
+
+The first reply that meets both is used. If none reaches 90% within
+the attempts, the closest valid reply is used and a WARNING with the
+score and the off-TOC words is printed, so that course can be reviewed.
 
 ## Running
 
@@ -82,6 +102,14 @@ You'll be asked to choose:
   reported in the summary at the end, and processing continues with
   the next row.
 
+  As each row finishes, its result is written into the batch Excel
+  file itself, in two columns added right after `TOC File Path`:
+  **CID** (the course ID) and **CID Status** (`Created`, `FAILED: ...`,
+  or `Created - later step FAILED: ...` when the CID exists but a later
+  page failed). Running the same file again reuses these columns. If
+  the file is open in Excel, close it - otherwise the results are saved
+  to `<file>_with_CIDs.xlsx` next to it.
+
 ## Other tools
 
 All of these use the same logged-in Chrome session as `main.py`.
@@ -90,17 +118,46 @@ All of these use the same logged-in Chrome session as `main.py`.
 failing does not stop the rest.
 
 - **`python logo_update.py`** - adds the `541 - Simplilearn_New` logo to
-  existing CIDs: Basic page (Accreditation Heading + Accreditation
-  Logos, max 2 allowed) and B2B SkillUp (Accreditation Configuration =
-  Edit for SLH + Logos). Ticks "I have reviewed and validated the
-  skills listed." if it is unticked. Both pages are reloaded to verify
-  the save.
+  existing CIDs.
+  - Basic page: only if the Logos section is empty (no Accreditation
+    Heading, no Accreditation Logos) it sets the heading and logo to
+    Simplilearn_New. If anything is already there it is a tool logo
+    and is left untouched.
+  - B2B SkillUp: sets Accreditation Configuration = Edit for SLH; any
+    other logo is cleared with Remove All so Simplilearn_New is the only
+    logo. Ticks "I have reviewed and validated the skills listed." if it
+    is unticked.
+  - Both pages are reloaded to verify the save.
 - **`python sunsettled.py`** - unlives CIDs: sets B2B SkillUp > Course
   Basics > Part of other product offering to **None** and submits.
   Nothing else is changed. Asks you to type `YES` before changing
   anything.
 - **`python check_cid.py 8071 8072`** - read-only check of CIDs created
   by `main.py`; reports PASS/FAIL for each saved value. Never saves.
+
+## Windows exe (for the team)
+
+`CID_Automation.exe` bundles every tool above behind one menu, so team
+desktops need no Python. Each desktop needs only Google Chrome and
+Ollama with `llama3.2:3b` pulled. Double-click the exe and pick:
+
+1. Create / Update CIDs (Single or Batch Excel)
+2. Update Accreditation Logo (Simplilearn_New)
+3. Sunset / Unlive CIDs
+4. Check CID (Read-only)
+5. Inspect Skills Page
+
+Command-line use: `CID_Automation.exe main | logo | sunset | check <id...> | inspect`.
+
+To rebuild it after changing the code:
+
+```powershell
+python -m pip install pyinstaller
+pyinstaller CID_Automation.spec
+```
+
+The new exe is written to `dist\CID_Automation.exe` (not committed -
+share it as a GitHub Release or on the team drive).
 
 ## Notes
 

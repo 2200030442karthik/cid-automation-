@@ -1,8 +1,11 @@
 import os
 import re
+import sys
 import json
 import math
+import time
 import datetime
+import subprocess
 import urllib.request
 import urllib.error
 import tkinter as tk
@@ -32,7 +35,19 @@ DUMMY_COURSE_LOGO = (
     "Introduction-to-Project-Management.svgz"
 )
 
-CERTIFICATE_FILE = Path(__file__).parent / "unname.jpg"
+def resolve_resource_path(filename):
+    """Resolve a bundled resource, preferring a custom copy beside the exe."""
+    if getattr(sys, "frozen", False):
+        exe_sibling = Path(sys.executable).parent / filename
+        if exe_sibling.exists():
+            return exe_sibling
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass) / filename
+    return Path(__file__).parent / filename
+
+
+CERTIFICATE_FILE = resolve_resource_path("unname.jpg")
 
 LEARNING_RATING = "4.5"
 
@@ -44,7 +59,10 @@ SIMPLILEARN_NEW_LOGO_NAME = "Simplilearn_New"
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
 OLLAMA_MODEL = "llama3.2:3b"
 OLLAMA_TIMEOUT_SECONDS = 180
-MAX_OLLAMA_ATTEMPTS = 8
+MAX_OLLAMA_ATTEMPTS = 10
+
+# Fresh conversation after this many attempts (see run_generation_attempts).
+ATTEMPTS_PER_ROUND = 5
 
 # Paid fallback, used ONLY when local Ollama cannot produce a valid
 # Skills/Overview result. The key is read from the OPENAI_API_KEY
@@ -77,9 +95,14 @@ SKILL RULES
 6. Avoid overly broad skills.
 7. Avoid duplicate or overlapping skills.
 8. Use concise skill names suitable for a CID/course catalogue:
-   2-8 words, a noun phrase (e.g. "Data Validation with Lookup
-   Functions"), never a full sentence.
-9. Every topic in the TOC includes its duration. Use this to judge
+   2-8 words, a noun phrase built from this course's own TOC terms
+   (pattern: "<TOC subject> <competency noun>", such as "<topic>
+   Configuration" or "<topic> with <TOC tool>"), never a full
+   sentence. Never reuse an example - every word must fit THIS TOC.
+9. Every topic in the TOC includes its duration, and every lesson
+   shows its [% of course]. These numbers are only for weighting -
+   never write a duration or percentage in the output.
+   Every topic in the TOC includes its duration. Use this to judge
    how much of the course is actually about each concept - do not
    treat every listed topic as equally important.
 10. A skill must be supported either by MULTIPLE topics/lessons, or
@@ -92,6 +115,20 @@ SKILL RULES
     course that is overwhelmingly about a different subject, do not
     let that minor topic become one of the 5 skills just because it
     is easy to name.
+
+TOC FIDELITY RULES (most important)
+
+1. Every subject word you write - every topic, tool, feature,
+   document, technique or concept - must appear in the TOC. Prefer
+   the exact words from the TOC KEY TERMS list.
+2. Do not add related topics the TOC does not name, even if they
+   are commonly taught with this subject (for example, do not add
+   "pivot tables", "Gantt charts", "social engineering", "empathy"
+   or "balance sheets" unless the TOC lists them).
+3. If the TOC is short, stay with what it names: describe the same
+   TOC topics from different angles rather than inventing new ones.
+4. Cover the whole TOC: every lesson with a large share of the
+   course must be reflected in a skill or in the overview.
 
 COURSE OVERVIEW RULES
 
@@ -584,6 +621,163 @@ def parse_batch_excel(file_path):
 # STEP 0 - SKILLS + OVERVIEW VIA LOCAL OLLAMA
 # ============================================================
 
+# ============================================================
+# STEP 0 - BATCH RESULTS WRITTEN BACK TO THE EXCEL FILE
+# ============================================================
+
+BATCH_CID_HEADER = "CID"
+BATCH_STATUS_HEADER = "CID Status"
+
+
+class BatchResultWriter:
+    """
+    Writes each course's CID (and status) into the batch Excel file,
+    in columns right after "TOC File Path", as soon as that row is done
+    - so a stopped or crashed batch still records every CID created.
+
+    If the file is open in Excel (locked), results are kept in memory
+    and saved at the end; if it is still locked then, a copy named
+    "<file>_with_CIDs.xlsx" is saved next to it instead.
+    """
+
+    def __init__(self, batch_path):
+
+        self.batch_path = Path(batch_path)
+        self.keep_vba = self.batch_path.suffix.lower() == ".xlsm"
+        self.workbook = openpyxl.load_workbook(
+            str(self.batch_path), keep_vba=self.keep_vba
+        )
+        self.worksheet = self.workbook.worksheets[0]
+        self.unsaved = False
+        self.saved_to = None
+
+        header = [
+            clean_toc_text(cell.value).lower()
+            for cell in self.worksheet[1]
+        ]
+
+        def column_of(name):
+            for index, value in enumerate(header, start=1):
+                if value == name.lower():
+                    return index
+            return None
+
+        self.cid_column = column_of(BATCH_CID_HEADER)
+        self.status_column = column_of(BATCH_STATUS_HEADER)
+
+        if self.cid_column is None:
+
+            toc_index = find_toc_column(
+                header, "toc file path", "toc path", "toc"
+            )
+            self.cid_column = (
+                toc_index + 2 if toc_index is not None
+                else len(header) + 1
+            )
+            self.worksheet.insert_cols(self.cid_column)
+            self.worksheet.cell(1, self.cid_column, BATCH_CID_HEADER)
+
+            if self.status_column is not None and (
+                self.status_column >= self.cid_column
+            ):
+                self.status_column += 1
+
+        if self.status_column is None:
+
+            self.status_column = self.cid_column + 1
+            self.worksheet.insert_cols(self.status_column)
+            self.worksheet.cell(1, self.status_column, BATCH_STATUS_HEADER)
+
+        header_cell = self.worksheet.cell(1, self.cid_column - 1)
+
+        for column in (self.cid_column, self.status_column):
+            cell = self.worksheet.cell(1, column)
+            if header_cell.has_style:
+                cell._style = header_cell._style
+
+        letter = openpyxl.utils.get_column_letter
+        self.worksheet.column_dimensions[letter(self.cid_column)].width = 10
+        self.worksheet.column_dimensions[letter(self.status_column)].width = 45
+
+        self.save(final=False)
+
+    def record(self, row_number, course_id, status):
+
+        self.worksheet.cell(
+            row_number, self.cid_column,
+            int(course_id) if str(course_id or "").isdigit()
+            else (course_id or None),
+        )
+        self.worksheet.cell(row_number, self.status_column, status)
+        self.save(final=False)
+
+    def save(self, final):
+
+        try:
+            self.workbook.save(str(self.batch_path))
+            self.unsaved = False
+            self.saved_to = self.batch_path
+            return
+
+        except PermissionError:
+
+            self.unsaved = True
+
+            if not final:
+                print(
+                    "\nNOTE: the batch Excel file is open in another "
+                    "program, so CIDs could not be written yet. Close it "
+                    "- they will be saved at the end of the run."
+                )
+                return
+
+        copy_path = self.batch_path.with_name(
+            f"{self.batch_path.stem}_with_CIDs{self.batch_path.suffix}"
+        )
+
+        try:
+            self.workbook.save(str(copy_path))
+            self.unsaved = False
+            self.saved_to = copy_path
+        except PermissionError:
+            self.saved_to = None
+
+    def finish(self):
+
+        if self.unsaved:
+            self.save(final=True)
+
+        if self.saved_to is None:
+            print(
+                "\nWARNING: CIDs could not be written to the batch Excel "
+                "file (it is locked). Copy them from the summary above."
+            )
+        else:
+            print(f"\nCIDs written to the Excel file:\n{self.saved_to}")
+
+
+def lesson_duration_shares(toc_data):
+    """Share of total course duration per lesson, or None if unknown."""
+
+    totals = []
+
+    for lesson in toc_data["lessons"]:
+
+        durations = [t["duration_seconds"] for t in lesson["topics"]]
+
+        if any(d is None for d in durations):
+            return None
+
+        totals.append(sum(durations))
+
+    course_total = sum(totals)
+
+    if course_total <= 0:
+        return None
+
+    return [total / course_total for total in totals]
+
+
 def format_toc_for_prompt(toc_data):
 
     lines = [
@@ -591,10 +785,19 @@ def format_toc_for_prompt(toc_data):
         "",
     ]
 
+    shares = lesson_duration_shares(toc_data)
+
     for index, lesson in enumerate(toc_data["lessons"], start=1):
 
         lesson_name = lesson["lesson_name"] or f"Lesson {index}"
-        lines.append(f"Lesson {index}: {lesson_name}")
+
+        if shares and len(toc_data["lessons"]) > 1:
+            lines.append(
+                f"Lesson {index}: {lesson_name} "
+                f"[{round(shares[index - 1] * 100)}% of course]"
+            )
+        else:
+            lines.append(f"Lesson {index}: {lesson_name}")
 
         for topic in lesson["topics"]:
 
@@ -727,15 +930,395 @@ def find_minor_topic_skills(cleaned_skills, toc_data):
     return flagged
 
 
-def call_ollama_chat(messages):
+# ------------------------------------------------------------
+# TOC MATCH SCORING
+# ------------------------------------------------------------
+# "TOC match" = share of the subject-matter words in the skills +
+# overview that actually occur in the TOC (course name, lesson names,
+# topic names). Catalogue verbs and connective words ("learn",
+# "apply", "identify", "effective"...) carry no subject matter, so
+# they are not counted either way. A word like "Gantt" or "empathy"
+# that the TOC never mentions counts against the match.
 
+TOC_MATCH_TARGET = 0.90
+
+# A lesson holding at least this share of course duration must be
+# reflected somewhere in the skills or overview.
+MAJOR_LESSON_SHARE = 0.15
+
+TOC_GENERIC_WORDS = set("""
+learn learning learner build building develop developing development
+apply applying application use using usage create creating creation
+manage managing management effective effectively efficient efficiently
+efficiency skill skills technique techniques practical practice
+practices strategy strategies strategic approach approaches method
+methods tool tools fundamental fundamentals essential essentials core
+basic basics understand understanding gain gaining explore exploring
+master mastering improve improving enhance enhancing work working
+professional professionals confidence confident confidently real world
+everyday daily task tasks process processes key concept concepts best
+productivity productive success successful successfully hands including
+include includes cover covers covering ability abilities knowledge
+capability capabilities implement implementing implementation common
+advanced intermediate beginner level levels set setting setup different
+various plus well along way ways solid strong clear clearly better
+quick quickly easy easily simple simply identify identifying
+identification recognize recognizing recognition analyze analyzing
+analysis assess assessing assessment evaluate evaluating evaluation
+plan planning prepare preparing preparation organize organizing
+organization handle handling navigate navigating navigation explain
+explaining review reviewing perform performing apply interpret
+interpreting make making decision decisions respond responding avoid
+avoiding prevent preventing protect protecting support supporting
+ensure ensuring maintain maintaining structure structured structuring
+overview introduction introductory foundation foundations foundational
+principles principle competency competencies proficiency proficient
+related relevant specific specifically major main full complete
+comprehensive range wide variety multiple several many new modern
+within beyond related across throughout combine combining combined
+step steps stage stages part parts such through provide provides
+providing based high quality feature features content contents drive
+driven drives individual individuals consistent accurate accurately
+deeper able confidently focus focused focusing used enable enables
+enabling available utilize utilizing utilise crucial important term
+aspect aspects example examples scenario scenarios
+""".split())
+
+
+def toc_word_stem(word):
+    """Very light stemmer so 'sheets'/'sheet' and 'tracking'/'track' match."""
+
+    for suffix in (
+        "isation", "ization", "ations", "ation", "ments", "ment",
+        "ings", "ing", "ities", "ity", "ies", "ied", "ers", "er",
+        "ed", "es", "s", "ly", "al",
+    ):
+        if len(word) > len(suffix) + 3 and word.endswith(suffix):
+            word = word[: -len(suffix)]
+            break
+
+    # "issue"/"issues" -> "issu", "update"/"updated" -> "updat"
+    if len(word) > 4 and word.endswith("e"):
+        word = word[:-1]
+
+    return word
+
+
+def toc_content_words(text):
+    """Subject-matter words of a text (no stopwords, no generic words)."""
+
+    return [
+        word
+        for word in re.findall(r"[a-z0-9]+", str(text).lower())
+        if word not in STOPWORDS
+        and word not in TOC_GENERIC_WORDS
+        and len(word) > 2
+    ]
+
+
+def toc_vocabulary(toc_data):
+
+    texts = [toc_data["course_name"]]
+
+    for lesson in toc_data["lessons"]:
+        texts.append(lesson["lesson_name"] or "")
+        texts.extend(topic["text"] for topic in lesson["topics"])
+
+    return {
+        toc_word_stem(word)
+        for text in texts
+        for word in re.findall(r"[a-z0-9]+", str(text).lower())
+    }
+
+
+def toc_key_terms(toc_data, limit=60):
+    """Distinct TOC subject terms in their original spelling, for the prompt."""
+
+    seen = set()
+    terms = []
+    texts = [toc_data["course_name"]]
+
+    for lesson in toc_data["lessons"]:
+        texts.append(lesson["lesson_name"] or "")
+        texts.extend(topic["text"] for topic in lesson["topics"])
+
+    for text in texts:
+        for word in re.findall(r"[A-Za-z0-9][A-Za-z0-9+#./-]*", str(text)):
+            word = word.strip("./-")
+            lower = word.lower()
+            if (
+                len(lower) <= 2
+                or lower in STOPWORDS
+                or lower in TOC_GENERIC_WORDS
+                or lower.isdigit()
+            ):
+                continue
+            stem = toc_word_stem(lower)
+            if stem in seen:
+                continue
+            seen.add(stem)
+            terms.append(word)
+
+    return terms[:limit]
+
+
+def toc_match_report(skills, overview, toc_data):
+    """
+    Score how closely the generated text sticks to the TOC.
+
+    Returns:
+        match            - share of subject words found in the TOC (0-1)
+        off_toc_words    - subject words that are NOT in the TOC
+        missing_lessons  - major lessons not reflected anywhere
+        coverage         - share of course duration reflected (0-1)
+    """
+
+    vocabulary = toc_vocabulary(toc_data)
+    output_text = " ".join(skills) + " " + overview
+    content = toc_content_words(output_text)
+
+    off_toc = []
+
+    for word in content:
+        if toc_word_stem(word) not in vocabulary and word not in off_toc:
+            off_toc.append(word)
+
+    if content:
+        off_count = sum(
+            1 for word in content if toc_word_stem(word) not in vocabulary
+        )
+        match = 1 - off_count / len(content)
+    else:
+        match = 0.0
+
+    output_stems = {toc_word_stem(word) for word in content}
+    course_stems = {
+        toc_word_stem(word)
+        for word in toc_content_words(toc_data["course_name"])
+    }
+
+    shares = lesson_duration_shares(toc_data)
+    lesson_count = len(toc_data["lessons"])
+    covered_share = 0.0
+    missing_lessons = []
+
+    for index, lesson in enumerate(toc_data["lessons"]):
+
+        lesson_text = " ".join(
+            [lesson["lesson_name"] or ""]
+            + [topic["text"] for topic in lesson["topics"]]
+        )
+
+        lesson_stems = {
+            toc_word_stem(word) for word in toc_content_words(lesson_text)
+        }
+
+        # Course-name words appear everywhere, so they cannot prove a
+        # particular lesson is covered - unless that is all it has.
+        distinctive = (lesson_stems - course_stems) or lesson_stems
+
+        share = shares[index] if shares else 1 / lesson_count
+
+        if not distinctive or distinctive & output_stems:
+            covered_share += share
+        elif share >= MAJOR_LESSON_SHARE:
+            missing_lessons.append(
+                f"{lesson['lesson_name'] or f'Lesson {index + 1}'} "
+                f"(~{round(share * 100)}% of the course)"
+            )
+
+    return {
+        "match": match,
+        "off_toc_words": off_toc,
+        "missing_lessons": missing_lessons,
+        "coverage": covered_share,
+    }
+
+
+def toc_match_problems(result, toc_data):
+    """Feedback for the model when the output drifts away from the TOC."""
+
+    report = toc_match_report(
+        [str(skill) for skill in result.get("skills", [])],
+        str(result.get("overview", "")),
+        toc_data,
+    )
+
+    problems = []
+
+    if report["match"] < TOC_MATCH_TARGET:
+
+        problems.append(
+            f"Only {round(report['match'] * 100)}% of your subject words "
+            "come from the TOC (target: at least "
+            f"{round(TOC_MATCH_TARGET * 100)}%). These words do NOT "
+            f"appear anywhere in the TOC: {report['off_toc_words']}. "
+            "Remove them, or replace them with the TOC's own terms "
+            "(see the TOC KEY TERMS list). Do not add tools, topics, "
+            "examples or claims that the TOC does not name."
+        )
+
+    if report["missing_lessons"]:
+
+        problems.append(
+            "These major lessons are not reflected in any skill or in "
+            f"the overview: {report['missing_lessons']}. Cover them, "
+            "weighted by their share of the course."
+        )
+
+    specificity = skill_specificity_problems(
+        [str(skill).strip() for skill in result.get("skills", [])],
+        str(result.get("overview", "")),
+        toc_data,
+    )
+    report["specificity_problems"] = len(specificity)
+    problems.extend(specificity)
+
+    return problems, report
+
+
+def skill_specificity_problems(skills, overview, toc_data):
+    """
+    Stop the model from "scoring" by repeating TOC words: each skill
+    must point at a specific lesson/topic, skills must not overlap,
+    and the overview must not repeat itself.
+    """
+
+    problems = []
+
+    course_stems = {
+        toc_word_stem(word)
+        for word in toc_content_words(toc_data["course_name"])
+    }
+
+    # Courses with 1-2 lessons are judged by topic, others by lesson.
+    if len(toc_data["lessons"]) >= 3:
+        units = [
+            " ".join(
+                [lesson["lesson_name"] or ""]
+                + [topic["text"] for topic in lesson["topics"]]
+            )
+            for lesson in toc_data["lessons"]
+        ]
+    else:
+        units = [
+            topic["text"]
+            for lesson in toc_data["lessons"]
+            for topic in lesson["topics"]
+        ]
+
+    unit_stems = [
+        {toc_word_stem(word) for word in toc_content_words(unit)}
+        - course_stems
+        for unit in units
+    ]
+
+    skill_stems = [
+        {toc_word_stem(word) for word in toc_content_words(skill)}
+        - course_stems
+        for skill in skills
+    ]
+
+    unanchored = [
+        skill
+        for skill, stems in zip(skills, skill_stems)
+        if not any(stems & unit for unit in unit_stems if unit)
+    ]
+
+    # One umbrella skill built on the course name is fine.
+    if len(unanchored) > 1:
+
+        problems.append(
+            "These skills only restate the course name or generic "
+            f"words and are not tied to a specific TOC lesson or topic: "
+            f"{unanchored}. Make each skill name a different specific "
+            "lesson/topic from the TOC."
+        )
+
+    overlapping = []
+
+    for i in range(len(skills)):
+        for j in range(i + 1, len(skills)):
+            a, b = skill_stems[i], skill_stems[j]
+            if a and b and len(a & b) / len(a | b) >= 0.6:
+                overlapping.append(f"'{skills[i]}' / '{skills[j]}'")
+
+    if overlapping:
+
+        problems.append(
+            "These skills overlap (same TOC subject twice): "
+            f"{overlapping}. Replace one of each pair with a skill for "
+            "a different TOC lesson/topic."
+        )
+
+    overview_words = re.findall(r"[a-z0-9]+", overview.lower())
+    seen_phrases = set()
+    repeated = []
+
+    # Two-word subject phrases ("fiduciary duties") repeated 3+ times
+    # are padding too.
+    pair_counts = {}
+
+    for index in range(len(overview_words) - 1):
+        pair = overview_words[index:index + 2]
+        if all(
+            word not in STOPWORDS
+            and word not in TOC_GENERIC_WORDS
+            and toc_word_stem(word) not in course_stems
+            for word in pair
+        ):
+            key = " ".join(pair)
+            pair_counts[key] = pair_counts.get(key, 0) + 1
+
+    for key, count in pair_counts.items():
+        if count >= 3 and key not in repeated:
+            repeated.append(key)
+
+    for index in range(len(overview_words) - 2):
+
+        phrase = overview_words[index:index + 3]
+
+        if not any(
+            toc_word_stem(word) not in course_stems
+            and word not in STOPWORDS
+            and word not in TOC_GENERIC_WORDS
+            for word in phrase
+        ):
+            continue
+
+        key = " ".join(phrase)
+
+        if key in seen_phrases and key not in repeated:
+            repeated.append(key)
+
+        seen_phrases.add(key)
+
+    if repeated:
+
+        problems.append(
+            f"The overview repeats itself: {repeated}. Mention each TOC "
+            "topic once and use the space for a different TOC topic."
+        )
+
+    return problems
+
+
+class ModelJSONError(Exception):
+    """The model replied, but not with valid JSON."""
+
+
+def call_ollama_chat(messages, variant=0):
+
+    # variant 0 is the deterministic answer; later rounds use a little
+    # temperature with a fixed seed, so they differ but stay repeatable.
     payload = {
         "model": OLLAMA_MODEL,
         "messages": messages,
         "format": "json",
         "stream": False,
         "options": {
-            "temperature": 0.3,
+            "temperature": 0 if variant == 0 else 0.4,
+            "seed": 42 + variant,
             # Ollama's default context window is small and it silently
             # drops whatever doesn't fit - large TOCs plus retry
             # feedback need room so the whole TOC is actually read.
@@ -777,7 +1360,7 @@ def call_ollama_chat(messages):
 
     except json.JSONDecodeError as error:
 
-        raise Exception(
+        raise ModelJSONError(
             "Ollama did not return valid JSON for the Skills/Overview "
             "request.\n\n"
             f"Raw response:\n{content}\n\n"
@@ -785,7 +1368,7 @@ def call_ollama_chat(messages):
         )
 
 
-def call_openai_chat(messages):
+def call_openai_chat(messages, variant=0):
 
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
 
@@ -799,7 +1382,7 @@ def call_openai_chat(messages):
         "model": OPENAI_MODEL,
         "messages": messages,
         "response_format": {"type": "json_object"},
-        "temperature": 0.3,
+        "temperature": 0 if variant == 0 else 0.4,
     }
 
     request = urllib.request.Request(
@@ -842,7 +1425,7 @@ def call_openai_chat(messages):
 
     except json.JSONDecodeError as error:
 
-        raise Exception(
+        raise ModelJSONError(
             "OpenAI did not return valid JSON for the Skills/Overview "
             "request.\n\n"
             f"Raw response:\n{content}\n\n"
@@ -857,10 +1440,18 @@ OVERVIEW_BANNED_PATTERNS = [
     r"\b(?:this|the|our|in this) (?:course|program|programme|training|module|class|masterclass|workshop|session|bootcamp)\b",
     r"\bequips (?:learners|participants|students|you)\b",
     r"\bteach(?:es|ing)?\b",
-    r"\byou will (?:learn|gain|be able)\b",
+    r"\byou(?:'ll| will)\b",
     r"\b(?:learners?|participants?|students?) will\b",
     r"\bdesigned to\b",
 ]
+
+
+# Skills that read like a lesson heading rather than a competency.
+SKILL_HEADING_PATTERN = (
+    r"^(?:intro\b|introduction|introducing|what\b|how\b|why\b|when\b|"
+    r"welcome|overview|summary|conclusion|getting started|course\b|"
+    r"lesson\b|module\b|part\b|chapter\b)"
+)
 
 
 def validate_ollama_result(result, toc_data):
@@ -934,6 +1525,22 @@ def validate_ollama_result(result, toc_data):
                 "of repeating a single topic or lesson name."
             )
 
+        heading_like = [
+            skill for skill in cleaned_skills
+            if skill.endswith("?")
+            or re.match(SKILL_HEADING_PATTERN, skill, re.IGNORECASE)
+        ]
+
+        if heading_like:
+
+            problems.append(
+                "These skills are lesson headings, not competencies: "
+                f"{heading_like}. Rewrite each as a competency noun "
+                "phrase that names what the learner can do with the TOC "
+                "subject (e.g. '<TOC subject> Assessment' or '<TOC "
+                "subject> with <TOC tool>')."
+            )
+
         minor_matches = find_minor_topic_skills(cleaned_skills, toc_data)
 
         if minor_matches:
@@ -987,6 +1594,13 @@ def validate_ollama_result(result, toc_data):
                     f"300-350, aim for about {target}). Remove some "
                     "detail while keeping it accurate to the TOC."
                 )
+
+        if "%" in overview or re.search(r"\bpercent", overview, re.I):
+            problems.append(
+                "The overview mentions a percentage. The [% of course] "
+                "values in the TOC are only for weighting - never write "
+                "them in the overview."
+            )
 
         self_references = sorted({
             match.group(0)
@@ -1068,35 +1682,242 @@ def generate_skills_and_overview_via_ollama(toc_data):
             )
 
 
-def run_generation_attempts(toc_data, call_model, model_label, max_attempts):
+OVERVIEW_REPAIR_SYSTEM_PROMPT = """You edit one course catalogue
+paragraph so that its length is right. Rules:
+- Keep it one paragraph, professional catalogue voice.
+- Keep what is already there; only add or remove a short clause.
+- Every subject word must come from the course TOC you are given.
+- Never refer to the course itself ("This course", "teaches",
+  "Learners will", "Designed to"...).
+- Never mention durations or percentages.
+- Respond with ONLY JSON: {"overview": "the edited paragraph"}
+"""
+
+
+def unmentioned_toc_topics(overview, toc_data, limit=3):
+    """TOC topics (longest first) whose words the overview never uses."""
+
+    overview_stems = {
+        toc_word_stem(word) for word in toc_content_words(overview)
+    }
+    course_stems = {
+        toc_word_stem(word)
+        for word in toc_content_words(toc_data["course_name"])
+    }
+
+    topics = [
+        topic
+        for lesson in toc_data["lessons"]
+        for topic in lesson["topics"]
+    ]
+    topics.sort(key=lambda t: -(t["duration_seconds"] or 0))
+
+    found = []
+
+    for topic in topics:
+        stems = {
+            toc_word_stem(word) for word in toc_content_words(topic["text"])
+        } - course_stems
+        if stems and not stems & overview_stems:
+            found.append(topic["text"])
+        if len(found) >= limit:
+            break
+
+    return found
+
+
+def repair_overview_length(call_model, skills, overview, toc_data, attempts=3):
+    """
+    Focused fix when only the overview length is wrong: a short,
+    single-purpose request works far better for a small local model
+    than a long correction conversation. Returns a fixed overview or
+    None.
+    """
 
     toc_text = format_toc_for_prompt(toc_data)
 
-    messages = [
+    for _ in range(attempts):
+
+        length = len(overview)
+
+        if 300 <= length <= 350:
+            return overview
+
+        if length < 300:
+            topics = unmentioned_toc_topics(overview, toc_data)
+            if topics:
+                hint = (
+                    "Add one short clause naming these TOC topics that "
+                    f"are not mentioned yet: {topics}."
+                )
+            else:
+                hint = (
+                    "Add one short clause that states a TOC topic more "
+                    "precisely, using its exact TOC wording."
+                )
+            instruction = (
+                f"This paragraph is {length} characters. It must be "
+                f"310-340 characters, so add about {325 - length} "
+                f"characters. {hint}"
+            )
+        else:
+            instruction = (
+                f"This paragraph is {length} characters. It must be "
+                f"310-340 characters, so remove about {length - 325} "
+                "characters by shortening a list or dropping a minor "
+                "clause."
+            )
+
+        messages = [
+            {"role": "system", "content": OVERVIEW_REPAIR_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Course TOC:\n\n{toc_text}\n\n"
+                    f"Paragraph:\n{overview}\n\n{instruction}"
+                ),
+            },
+        ]
+
+        try:
+            result = call_model(messages, 0)
+        except ModelJSONError:
+            continue
+
+        if not isinstance(result, dict):
+            continue
+
+        candidate = str(result.get("overview") or "").strip()
+
+        if not candidate:
+            continue
+
+        if validate_ollama_result(
+            {"skills": skills, "overview": candidate}, toc_data
+        ) == []:
+            return candidate
+
+        # Keep moving toward the range even if this edit is not
+        # perfect yet, unless it went the wrong way.
+        if abs(len(candidate) - 325) < abs(length - 325):
+            overview = candidate
+
+    return None
+
+
+def toc_candidate_score(report):
+    """Rank valid candidates: TOC match first, then coverage."""
+
+    return (
+        report["match"]
+        + 0.5 * report["coverage"]
+        - 0.1 * len(report["missing_lessons"])
+        - 0.15 * report.get("specificity_problems", 0)
+    )
+
+
+def run_generation_attempts(toc_data, call_model, model_label, max_attempts):
+    """
+    Ask the model repeatedly, feeding back every problem found.
+
+    Hard standards (validate_ollama_result) must always pass. Among
+    results that pass them, the first one that also reaches the TOC
+    match target is used straight away; otherwise the closest-to-TOC
+    valid result is used after the last attempt, with a warning.
+    """
+
+    toc_text = format_toc_for_prompt(toc_data)
+    key_terms = ", ".join(toc_key_terms(toc_data))
+
+    initial_messages = [
         {"role": "system", "content": SKILLS_OVERVIEW_SYSTEM_PROMPT},
-        {"role": "user", "content": f"Course TOC:\n\n{toc_text}"},
+        {
+            "role": "user",
+            "content": (
+                f"Course TOC:\n\n{toc_text}\n\n"
+                f"TOC KEY TERMS (build skills and overview from these "
+                f"words): {key_terms}"
+            ),
+        },
     ]
 
+    messages = list(initial_messages)
+    variant = 0
     last_problems = []
+    best = None
 
     for attempt in range(1, max_attempts + 1):
+
+        # A long correction thread confuses a small model: start a
+        # fresh conversation (different seed) every few attempts and
+        # keep the best valid answer across all of them.
+        if attempt > 1 and (attempt - 1) % ATTEMPTS_PER_ROUND == 0:
+            variant += 1
+            messages = list(initial_messages)
+            print(f"\nStarting a fresh attempt round (variant {variant}).")
 
         print(
             f"\nAsking {model_label} to analyse the TOC... "
             f"attempt {attempt}/{max_attempts}"
         )
 
-        result = call_model(messages)
+        try:
+            result = call_model(messages, variant)
+        except ModelJSONError as error:
+            # One malformed reply should not fail the whole course.
+            print(f"{model_label} returned invalid JSON - retrying.")
+            last_problems = [str(error).splitlines()[0]]
+            continue
+
+        if not isinstance(result, dict):
+            result = {}
 
         problems = validate_ollama_result(result, toc_data)
+
+        # Only the overview length is off: fix it with a focused edit
+        # instead of regenerating everything.
+        if problems and all(
+            problem.startswith("The overview is ") for problem in problems
+        ):
+            print(
+                f"Overview is {len(str(result.get('overview', '')).strip())} "
+                "characters - asking for a focused length fix..."
+            )
+            fixed = repair_overview_length(
+                call_model,
+                [str(skill).strip() for skill in result["skills"]],
+                str(result["overview"]).strip(),
+                toc_data,
+            )
+            if fixed:
+                result = dict(result, overview=fixed)
+                problems = validate_ollama_result(result, toc_data)
+
+        quality_problems, report = toc_match_problems(result, toc_data)
+
+        print(
+            f"TOC match: {round(report['match'] * 100)}% | "
+            f"lesson coverage: {round(report['coverage'] * 100)}%"
+        )
 
         if not problems:
 
             skills = [str(skill).strip() for skill in result["skills"]]
             overview = str(result["overview"]).strip()
+            score = toc_candidate_score(report)
 
-            return skills, overview
+            if best is None or score > best["score"]:
+                best = {
+                    "skills": skills,
+                    "overview": overview,
+                    "score": score,
+                    "report": report,
+                }
 
+            if not quality_problems:
+                return skills, overview
+
+        problems = problems + quality_problems
         last_problems = problems
 
         print(f"{model_label} output did not pass validation:")
@@ -1120,6 +1941,23 @@ def run_generation_attempts(toc_data, call_model, model_label, max_attempts):
             "role": "user",
             "content": feedback,
         })
+
+    if best is not None:
+
+        report = best["report"]
+
+        print(
+            f"\nWARNING: best {model_label} result reaches "
+            f"{round(report['match'] * 100)}% TOC match "
+            f"(target {round(TOC_MATCH_TARGET * 100)}%). It meets all "
+            "CID standards, so it is used - review the Skills/Overview "
+            "for this course."
+        )
+
+        if report["off_toc_words"]:
+            print(f"Words not found in the TOC: {report['off_toc_words']}")
+
+        return best["skills"], best["overview"]
 
     raise Exception(
         f"{model_label} could not produce a valid Skills/Overview "
@@ -4868,6 +5706,47 @@ def run_single_cid(
         duration_weeks=duration_weeks
     )
 
+    try:
+
+        return finish_cid_after_creation(
+            page=page,
+            course_id=course_id,
+            course_title=course_title,
+            course_overview=course_overview,
+            skills=skills,
+            course_level_input=course_level_input,
+            slh_hours=slh_hours,
+            seo_url=seo_url,
+        )
+
+    except Exception as error:
+
+        raise CIDStepError(
+            f"CID {course_id} was created, but a later step failed:\n"
+            f"{error}",
+            course_id,
+        ) from error
+
+
+class CIDStepError(Exception):
+    """A step failed after the CID already existed in Simplex."""
+
+    def __init__(self, message, course_id):
+        super().__init__(message)
+        self.course_id = course_id
+
+
+def finish_cid_after_creation(
+    page,
+    course_id,
+    course_title,
+    course_overview,
+    skills,
+    course_level_input,
+    slh_hours,
+    seo_url,
+):
+
     # ====================================================
     # STEP 3
     # ====================================================
@@ -5001,28 +5880,168 @@ def run_single_cid(
 # CHROME CONNECTION
 # ============================================================
 
+CHROME_DEBUG_PORT = 9222
+CHROME_DEBUG_URL = f"http://127.0.0.1:{CHROME_DEBUG_PORT}"
+
+# Dedicated, persistent Chrome profile for the automation. It lives
+# outside OneDrive and outside %TEMP%, so the Simplex login is kept
+# between runs and nobody's everyday Chrome profile is touched.
+CHROME_PROFILE_DIR = (
+    Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    / "CID_Automation"
+    / "ChromeProfile"
+)
+
+
+def debug_chrome_is_running():
+
+    try:
+        with urllib.request.urlopen(
+            f"{CHROME_DEBUG_URL}/json/version", timeout=2
+        ) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def find_chrome_executable():
+
+    candidates = []
+
+    for base in (
+        os.environ.get("PROGRAMFILES"),
+        os.environ.get("PROGRAMFILES(X86)"),
+        os.environ.get("LOCALAPPDATA"),
+    ):
+        if base:
+            candidates.append(
+                Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
+            )
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(
+                        hive,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+                        r"\App Paths\chrome.exe",
+                    ) as key:
+                        candidates.append(Path(winreg.QueryValue(key, None)))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+
+    for candidate in candidates:
+        if candidate and candidate.exists():
+            return candidate
+
+    return None
+
+
+def ensure_debug_chrome():
+    """
+    Make sure a Chrome with remote debugging on port 9222 is running.
+
+    If one is already open (e.g. started from the old shortcut), it is
+    used as-is. Otherwise Chrome is opened automatically on the Simplex
+    page with a dedicated automation profile, and the user is asked to
+    log in before the automation continues.
+    """
+
+    if debug_chrome_is_running():
+        return
+
+    chrome_path = find_chrome_executable()
+
+    if chrome_path is None:
+        raise Exception(
+            "Google Chrome was not found on this computer.\n\n"
+            "Install Google Chrome, then run the tool again."
+        )
+
+    CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("\nOpening Chrome for the automation...")
+
+    creation_flags = 0
+
+    if sys.platform == "win32":
+        # Chrome must stay open after this tool exits.
+        creation_flags = (
+            subprocess.DETACHED_PROCESS
+            | subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+
+    subprocess.Popen(
+        [
+            str(chrome_path),
+            f"--remote-debugging-port={CHROME_DEBUG_PORT}",
+            f"--user-data-dir={CHROME_PROFILE_DIR}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            SIMPLEX_BASE,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+        close_fds=True,
+    )
+
+    deadline = time.time() + 30
+
+    while not debug_chrome_is_running():
+
+        if time.time() > deadline:
+            raise Exception(
+                "Chrome was opened but its debugging port "
+                f"{CHROME_DEBUG_PORT} did not respond within 30 seconds.\n\n"
+                "Close every Chrome window that was opened by this tool "
+                "and run it again."
+            )
+
+        time.sleep(0.5)
+
+    print("\n==================================================")
+    print("CHROME OPENED")
+    print("==================================================")
+    print(
+        "Log into Simplex in the Chrome window that just opened\n"
+        f"({SIMPLEX_BASE}).\n"
+        "If it already shows you as logged in, nothing to do.\n"
+        "Keep that Chrome window open while the tool runs."
+    )
+
+    input("\nPress ENTER once you are logged in...")
+
+
 def connect_to_chrome(playwright):
 
+    ensure_debug_chrome()
+
     print(
-        "\nConnecting to existing Chrome..."
+        "\nConnecting to Chrome..."
     )
 
     try:
 
         browser = (
             playwright.chromium.connect_over_cdp(
-                "http://127.0.0.1:9222"
+                CHROME_DEBUG_URL
             )
         )
 
     except Exception as e:
 
         raise Exception(
-            "\nCould not connect to Chrome.\n\n"
-            "Make sure Chrome was started with:\n\n"
-            'chrome.exe --remote-debugging-port=9222 '
-            '--user-data-dir="%TEMP%\\ChromeDebug"\n\n'
-            "Then log into Simplex.\n\n"
+            "\nCould not connect to Chrome on port "
+            f"{CHROME_DEBUG_PORT}.\n\n"
+            "Close the Chrome window opened by this tool and run "
+            "it again - it will reopen Chrome automatically.\n\n"
             f"Original error: {e}"
         )
 
@@ -5178,6 +6197,8 @@ def main():
             successes = []
             failures = []
 
+            result_writer = BatchResultWriter(batch_path)
+
             for position, row in enumerate(batch_rows, start=1):
 
                 print(
@@ -5214,6 +6235,10 @@ def main():
                         **result,
                     })
 
+                    result_writer.record(
+                        row["row_number"], result["course_id"], "Created"
+                    )
+
                 except Exception as error:
 
                     print(
@@ -5223,11 +6248,33 @@ def main():
 
                     print(error)
 
+                    failed_cid = getattr(error, "course_id", None)
+
                     failures.append({
                         "row_number": row["row_number"],
                         "toc_path": str(row["toc_path"]),
                         "error": str(error),
+                        "course_id": failed_cid,
                     })
+
+                    error_lines = [
+                        line.strip()
+                        for line in str(error).splitlines()
+                        if line.strip()
+                    ]
+
+                    if failed_cid:
+                        # Line 1 is "CID x was created, but a later
+                        # step failed:" - the reason follows it.
+                        reason = (error_lines[1:] or ["Unknown error"])[0]
+                        status = f"Created - later step FAILED: {reason}"
+                    else:
+                        reason = (error_lines or ["Unknown error"])[0]
+                        status = f"FAILED: {reason}"
+
+                    result_writer.record(
+                        row["row_number"], failed_cid, status[:250]
+                    )
 
             # ====================================================
             # BATCH SUMMARY
@@ -5276,11 +6323,17 @@ def main():
                     print(
                         f"  Row {item['row_number']}: "
                         f"{item['toc_path']}"
+                        + (
+                            f" (Course ID {item['course_id']} was created)"
+                            if item.get("course_id") else ""
+                        )
                     )
 
                     print(
                         f"    Error: {item['error']}"
                     )
+
+            result_writer.finish()
 
             print(
                 "\n========================================"

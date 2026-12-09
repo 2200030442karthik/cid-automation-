@@ -2,11 +2,14 @@
 Adds the Simplilearn_New accreditation logo to CIDs that already exist.
 
 For each CID:
-  1. Basic page   - Accreditation Heading = Simplilearn_New and
-                    Accreditation Logos gets 541 - Simplilearn_New,
-                    then Save.
-  2. B2B SkillUp  - Accreditation Configuration = Edit for SLH and
-                    Logos gets 541 - Simplilearn_New, then Submit.
+  1. Basic page   - only when the Logos section is empty (no
+                    Accreditation Heading and no Accreditation Logos):
+                    Heading = Simplilearn_New, Logos gets
+                    541 - Simplilearn_New, then Save. If anything is
+                    already there it is a tool logo and is left as is.
+  2. B2B SkillUp  - Accreditation Configuration = Edit for SLH; any
+                    logo other than Simplilearn_New is cleared with
+                    Remove All, 541 - Simplilearn_New is added, Submit.
 Both pages are reloaded afterwards to confirm Simplex saved the values.
 
 Usage:
@@ -14,6 +17,7 @@ Usage:
 """
 
 import re
+import sys
 
 from playwright.sync_api import sync_playwright
 
@@ -28,10 +32,6 @@ from main import (
     connect_to_chrome,
 )
 
-
-# Simplex allows at most this many logos in the Basic page's
-# "Accreditation Logos for Old Course, SEM, Enterprise Page" list.
-MAX_BASIC_ACCREDITATION_LOGOS = 2
 
 SKILLS_VALIDATION_TEXT = "I have reviewed and validated the skills listed."
 
@@ -79,6 +79,157 @@ def parse_cid_input(raw):
     return list(dict.fromkeys(cids))
 
 
+def read_multiline_cid_input(prompt):
+    """
+    Read CIDs across one or more lines (handles comma/space-separated
+    lists as well as multi-line copy-paste from Excel). Reading stops
+    when the user submits a blank line or EOF is reached.
+    """
+
+    print(prompt)
+    lines = []
+
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+
+        if not line.strip():
+            if lines:
+                break
+            continue
+
+        lines.append(line)
+
+    return parse_cid_input("\n".join(lines))
+
+
+def pause_for_enter(prompt="\nPress ENTER to close..."):
+    """Flush any stray buffered console keys so ENTER prompt really waits."""
+
+    if sys.platform == "win32" and sys.stdin.isatty():
+        try:
+            import msvcrt
+
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        except Exception:
+            pass
+
+    try:
+        input(prompt)
+    except EOFError:
+        pass
+
+
+def logo_sources(page, select_id):
+    """
+    Raw values from both places Simplex keeps an accreditor pick-list:
+    the hidden '<select_id>_sorted_list' input and the <li data-cid>
+    chips. Used for the selection and for error messages.
+    """
+
+    hidden = page.locator(f"#{select_id}_sorted_list")
+    hidden_value = hidden.first.input_value() if hidden.count() else ""
+
+    chips = page.locator(f"ul.{select_id}_sortable_list li[data-cid]")
+    chip_values = [
+        (chips.nth(i).get_attribute("data-cid") or "").strip()
+        for i in range(chips.count())
+    ]
+
+    return hidden_value, chip_values
+
+
+# Simplex renders the 'Remove All' chip as <li data-cid="0">, so 0 is
+# never a real logo.
+REMOVE_ALL_CHIP_ID = "0"
+
+
+def selected_logo_ids(page, select_id):
+    """
+    Logo IDs currently picked in an accreditor pick-list. Only real
+    numeric IDs count - the 'Remove All' chip (0) and blanks are ignored.
+    """
+
+    hidden_value, chip_values = logo_sources(page, select_id)
+
+    return {
+        value.strip()
+        for value in hidden_value.split(",") + chip_values
+        if value.strip().isdigit() and value.strip() != REMOVE_ALL_CHIP_ID
+    }
+
+
+def describe_logos(page, select_id):
+    hidden_value, chip_values = logo_sources(page, select_id)
+    return f"hidden field = '{hidden_value}', chips = {chip_values}"
+
+
+def remove_all_logos(page, select_id):
+    """
+    Clear an accreditor pick-list using its 'Remove All' chip. Falls
+    back to each logo chip's own X if 'Remove All' does not clear it.
+    """
+
+    sortable = page.locator(f"ul.{select_id}_sortable_list")
+
+    # Look for 'Remove All' inside the list first, then next to it.
+    remove_all = sortable.get_by_text("Remove All", exact=False)
+
+    if remove_all.count() == 0:
+        remove_all = sortable.locator("xpath=..").get_by_text(
+            "Remove All", exact=False
+        )
+
+    if remove_all.count() > 0:
+
+        remove_all.first.click()
+        page.wait_for_timeout(500)
+
+        if selected_logo_ids(page, select_id):
+
+            # The click handler may sit on the chip's X rather than
+            # its text.
+            close = remove_all.first.locator("xpath=..").locator(
+                "a, button, span, i"
+            )
+
+            if close.count() > 0:
+                close.last.click()
+                page.wait_for_timeout(500)
+
+    # Fallback: remove the logos one by one with their own X.
+    for _ in range(10):
+
+        chips = page.locator(
+            f"ul.{select_id}_sortable_list "
+            f"li[data-cid]:not([data-cid='{REMOVE_ALL_CHIP_ID}'])"
+        )
+
+        if chips.count() == 0:
+            break
+
+        close = chips.first.locator("a, button, span, i")
+
+        if close.count() > 0:
+            close.last.click()
+        else:
+            chips.first.click()
+
+        page.wait_for_timeout(400)
+
+    remaining = selected_logo_ids(page, select_id)
+
+    if remaining:
+        raise Exception(
+            f"Could not remove the existing logos from '#{select_id}' "
+            f"(still selected: {', '.join(sorted(remaining))}; "
+            f"{describe_logos(page, select_id)}). Nothing was submitted."
+        )
+
+
 # ============================================================
 # BASIC PAGE
 # ============================================================
@@ -106,31 +257,31 @@ def update_basic_logo(page, course_id):
             "Accreditation Logos list (#accreditor_id) not found."
         )
 
-    heading_done = heading.input_value().strip() == SIMPLILEARN_NEW_LOGO_NAME
-    logo_done = accreditor_logo_selected(
-        page, "accreditor_id", SIMPLILEARN_NEW_LOGO_ID
+    current_heading = heading.input_value().strip()
+    current_logos = selected_logo_ids(page, "accreditor_id")
+
+    print(f"Accreditation Heading (current): {current_heading or '(empty)'}")
+    print(
+        "Accreditation Logos (current):",
+        ", ".join(sorted(current_logos)) or "(none)"
     )
 
-    if heading_done and logo_done:
+    if current_heading == SIMPLILEARN_NEW_LOGO_NAME and \
+            current_logos == {SIMPLILEARN_NEW_LOGO_ID}:
         print(
             f"Accreditation Heading and Logo already {SIMPLILEARN_NEW_LOGO_NAME}"
             " - nothing to save."
         )
         return "already set"
 
-    if not logo_done:
-
-        existing_logos = page.locator(
-            "ul.accreditor_id_sortable_list li[data-cid]"
-        ).count()
-
-        if existing_logos >= MAX_BASIC_ACCREDITATION_LOGOS:
-            raise Exception(
-                f"Accreditation Logos already has {existing_logos} logos "
-                f"(max {MAX_BASIC_ACCREDITATION_LOGOS} allowed), so "
-                f"{SIMPLILEARN_NEW_LOGO_NAME} cannot be added. Remove one "
-                "manually and run this CID again. Nothing was saved."
-            )
+    # Anything already in this section is a tool / partner logo
+    # (e.g. "Powered by" + EXIN) and must be left exactly as it is.
+    if current_heading or current_logos:
+        print(
+            "Logos section already has content - left as it is, "
+            "nothing saved."
+        )
+        return "skipped (has tool logos)"
 
     print(f"Setting Accreditation Heading = {SIMPLILEARN_NEW_LOGO_NAME}...")
     heading.fill(SIMPLILEARN_NEW_LOGO_NAME)
@@ -252,11 +403,17 @@ def update_skillup_logo(page, course_id):
             "(#slh_accreditation_source-slh) was not found."
         )
 
-    if accreditation_edit.is_checked() and accreditor_logo_selected(
-        page, "slh_accreditor_id", SIMPLILEARN_NEW_LOGO_ID
-    ):
+    current_logos = selected_logo_ids(page, "slh_accreditor_id")
+
+    print(
+        "Accreditation Logos (current):",
+        ", ".join(sorted(current_logos)) or "(none)"
+    )
+
+    if accreditation_edit.is_checked() and \
+            current_logos == {SIMPLILEARN_NEW_LOGO_ID}:
         print(
-            f"Edit for SLH and {SIMPLILEARN_NEW_LOGO_NAME} already set"
+            f"Edit for SLH with only {SIMPLILEARN_NEW_LOGO_NAME} already set"
             " - nothing to submit."
         )
         return "already set"
@@ -277,12 +434,34 @@ def update_skillup_logo(page, course_id):
 
     print("Accreditation Configuration - Edit for SLH: PASS")
 
+    # Only the new Simplilearn logo may stay here - anything else is
+    # an old logo and is cleared first.
+    old_logos = selected_logo_ids(page, "slh_accreditor_id")
+    old_logos.discard(SIMPLILEARN_NEW_LOGO_ID)
+
+    if old_logos:
+        print(
+            f"Old logos found ({', '.join(sorted(old_logos))}) - "
+            "clicking Remove All..."
+        )
+        remove_all_logos(page, "slh_accreditor_id")
+        print("Remove All: PASS")
+
     print(
         f"Selecting {SIMPLILEARN_NEW_LOGO_ID} - {SIMPLILEARN_NEW_LOGO_NAME} "
         "in Logos..."
     )
     add_accreditor_logo(page, "slh_accreditor_id", SIMPLILEARN_NEW_LOGO_ID)
-    print("Accreditation Logo: PASS")
+
+    if selected_logo_ids(page, "slh_accreditor_id") != {SIMPLILEARN_NEW_LOGO_ID}:
+        raise Exception(
+            f"Logos should contain only {SIMPLILEARN_NEW_LOGO_NAME} but has: "
+            f"{', '.join(sorted(selected_logo_ids(page, 'slh_accreditor_id')))}"
+            f" ({describe_logos(page, 'slh_accreditor_id')}). "
+            "Nothing was submitted."
+        )
+
+    print("Accreditation Logo: PASS - only", SIMPLILEARN_NEW_LOGO_NAME)
 
     # Simplex rejects the Submit when "I have reviewed and validated the
     # skills listed." is unticked - tick it only if it isn't already.
@@ -308,15 +487,20 @@ def update_skillup_logo(page, course_id):
             "Configuration is not Edit for SLH."
         )
 
-    if not accreditor_logo_selected(
-        page, "slh_accreditor_id", SIMPLILEARN_NEW_LOGO_ID
-    ):
+    saved_logos = selected_logo_ids(page, "slh_accreditor_id")
+
+    if saved_logos != {SIMPLILEARN_NEW_LOGO_ID}:
         raise Exception(
-            "B2B SkillUp save verification failed: "
-            f"{SIMPLILEARN_NEW_LOGO_NAME} logo is not saved."
+            "B2B SkillUp save verification failed: Logos should be only "
+            f"{SIMPLILEARN_NEW_LOGO_NAME} but saved as: "
+            f"{', '.join(sorted(saved_logos)) or '(none)'} "
+            f"({describe_logos(page, 'slh_accreditor_id')})."
         )
 
     print("B2B SkillUp: SAVE VERIFIED")
+
+    if old_logos:
+        return f"updated (removed {', '.join(sorted(old_logos))})"
 
     return "updated"
 
@@ -353,10 +537,11 @@ def main():
 
     else:
 
-        cids = parse_cid_input(input(
-            "\nEnter CIDs separated by comma or space "
-            "(e.g. 8071, 8072, 8073): "
-        ))
+        cids = read_multiline_cid_input(
+            "\nEnter CIDs separated by comma, space, or new lines "
+            "(e.g. 8071, 8072, 8073).\n"
+            "Press ENTER on a blank line when done:"
+        )
 
     print(f"\nCIDs to update ({len(cids)}): {', '.join(cids)}")
 
@@ -415,7 +600,7 @@ def main():
 
         print("\n========================================")
 
-        input("\nPress ENTER to close...")
+        pause_for_enter()
 
 
 if __name__ == "__main__":
@@ -433,4 +618,4 @@ if __name__ == "__main__":
         print(error)
         print("\n==================================================")
 
-        input("\nPress ENTER to close...")
+        pause_for_enter()

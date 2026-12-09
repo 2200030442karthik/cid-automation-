@@ -11,3 +11,7 @@ __pycache__/
 # OS junk
 Thumbs.db
 desktop.ini
+
+# PyInstaller output - share the exe via a GitHub Release, not git.
+build/
+dist/

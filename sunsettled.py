@@ -24,6 +24,8 @@ from logo_update import (
     click_skillup_submit,
     open_course_page,
     parse_cid_input,
+    pause_for_enter,
+    read_multiline_cid_input,
     skillup_url,
 )
 
@@ -146,10 +148,11 @@ def main():
 
     else:
 
-        cids = parse_cid_input(input(
-            "\nEnter CIDs separated by comma or space "
-            "(e.g. 8071, 8072, 8073): "
-        ))
+        cids = read_multiline_cid_input(
+            "\nEnter CIDs separated by comma, space, or new lines "
+            "(e.g. 8071, 8072, 8073).\n"
+            "Press ENTER on a blank line when done:"
+        )
 
     print(f"\nCIDs to UNLIVE ({len(cids)}): {', '.join(cids)}")
 
@@ -213,7 +216,7 @@ def main():
 
         print("\n========================================")
 
-        input("\nPress ENTER to close...")
+        pause_for_enter()
 
 
 if __name__ == "__main__":
@@ -231,4 +234,4 @@ if __name__ == "__main__":
         print(error)
         print("\n==================================================")
 
-        input("\nPress ENTER to close...")
+        pause_for_enter()

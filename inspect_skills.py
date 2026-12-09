@@ -1,5 +1,7 @@
 from playwright.sync_api import sync_playwright
 
+from main import ensure_debug_chrome, CHROME_DEBUG_URL
+
 
 ADDITIONAL_CONTENT_URL = (
     "https://i9simplex.simplilearn.com/admin/course/"
@@ -7,116 +9,122 @@ ADDITIONAL_CONTENT_URL = (
 )
 
 
-with sync_playwright() as p:
+def main():
 
-    print("=" * 50)
-    print("SIMPLEX SKILLS INSPECTION")
-    print("=" * 50)
+    with sync_playwright() as p:
 
-    print("\nConnecting to existing Chrome...")
+        print("=" * 50)
+        print("SIMPLEX SKILLS INSPECTION")
+        print("=" * 50)
 
-    browser = p.chromium.connect_over_cdp(
-        "http://127.0.0.1:9222"
-    )
+        ensure_debug_chrome()
 
-    print("Connected to Chrome.")
+        print("\nConnecting to Chrome...")
 
-    context = browser.contexts[0]
+        browser = p.chromium.connect_over_cdp(CHROME_DEBUG_URL)
 
-    if context.pages:
-        page = context.pages[0]
-    else:
-        page = context.new_page()
+        print("Connected to Chrome.")
 
-    print("\nOpening Additional Content page...")
+        context = browser.contexts[0]
 
-    page.goto(
-        ADDITIONAL_CONTENT_URL,
-        wait_until="domcontentloaded"
-    )
+        if context.pages:
+            page = context.pages[0]
+        else:
+            page = context.new_page()
 
-    page.wait_for_timeout(2000)
+        print("\nOpening Additional Content page...")
 
-    print("Current URL:")
-    print(page.url)
+        page.goto(
+            ADDITIONAL_CONTENT_URL,
+            wait_until="domcontentloaded"
+        )
 
-    print("\n" + "=" * 50)
-    print("INPUT ELEMENTS")
-    print("=" * 50)
+        page.wait_for_timeout(2000)
 
-    inputs = page.locator("input")
+        print("Current URL:")
+        print(page.url)
 
-    print(f"Total input elements: {inputs.count()}")
+        print("\n" + "=" * 50)
+        print("INPUT ELEMENTS")
+        print("=" * 50)
 
-    for i in range(inputs.count()):
+        inputs = page.locator("input")
 
-        element = inputs.nth(i)
+        print(f"Total input elements: {inputs.count()}")
 
-        try:
-            print(
-                f"\nINPUT {i + 1}"
-                f"\n  type  : {element.get_attribute('type')}"
-                f"\n  id    : {element.get_attribute('id')}"
-                f"\n  name  : {element.get_attribute('name')}"
-                f"\n  value : {element.input_value()}"
-                f"\n  class : {element.get_attribute('class')}"
-            )
-        except Exception as e:
-            print(f"  Could not inspect: {e}")
+        for i in range(inputs.count()):
 
-    print("\n" + "=" * 50)
-    print("BUTTONS")
-    print("=" * 50)
+            element = inputs.nth(i)
 
-    buttons = page.locator(
-        "button, input[type='button'], input[type='submit'], a"
-    )
-
-    print(f"Total buttons/links: {buttons.count()}")
-
-    for i in range(buttons.count()):
-
-        element = buttons.nth(i)
-
-        try:
-            text = element.inner_text().strip()
-
-            value = element.get_attribute("value")
-
-            if text or value:
+            try:
                 print(
-                    f"\nBUTTON/LINK {i + 1}"
-                    f"\n  text  : {text}"
-                    f"\n  value : {value}"
+                    f"\nINPUT {i + 1}"
+                    f"\n  type  : {element.get_attribute('type')}"
                     f"\n  id    : {element.get_attribute('id')}"
+                    f"\n  name  : {element.get_attribute('name')}"
+                    f"\n  value : {element.input_value()}"
                     f"\n  class : {element.get_attribute('class')}"
                 )
+            except Exception as e:
+                print(f"  Could not inspect: {e}")
 
-        except Exception:
-            pass
+        print("\n" + "=" * 50)
+        print("BUTTONS")
+        print("=" * 50)
 
-    print("\n" + "=" * 50)
-    print("SKILLS SECTION TEXT")
-    print("=" * 50)
+        buttons = page.locator(
+            "button, input[type='button'], input[type='submit'], a"
+        )
 
-    body_text = page.locator("body").inner_text()
+        print(f"Total buttons/links: {buttons.count()}")
 
-    lines = body_text.splitlines()
+        for i in range(buttons.count()):
 
-    for i, line in enumerate(lines):
+            element = buttons.nth(i)
 
-        if "Skills Covered" in line:
+            try:
+                text = element.inner_text().strip()
 
-            print("\nRelevant page area:")
+                value = element.get_attribute("value")
 
-            start = max(0, i - 3)
-            end = min(len(lines), i + 15)
+                if text or value:
+                    print(
+                        f"\nBUTTON/LINK {i + 1}"
+                        f"\n  text  : {text}"
+                        f"\n  value : {value}"
+                        f"\n  id    : {element.get_attribute('id')}"
+                        f"\n  class : {element.get_attribute('class')}"
+                    )
 
-            for x in lines[start:end]:
-                print(x)
+            except Exception:
+                pass
 
-    print("\n" + "=" * 50)
-    print("INSPECTION COMPLETE")
-    print("=" * 50)
+        print("\n" + "=" * 50)
+        print("SKILLS SECTION TEXT")
+        print("=" * 50)
 
-    input("\nPress ENTER to close...")
+        body_text = page.locator("body").inner_text()
+
+        lines = body_text.splitlines()
+
+        for i, line in enumerate(lines):
+
+            if "Skills Covered" in line:
+
+                print("\nRelevant page area:")
+
+                start = max(0, i - 3)
+                end = min(len(lines), i + 15)
+
+                for x in lines[start:end]:
+                    print(x)
+
+        print("\n" + "=" * 50)
+        print("INSPECTION COMPLETE")
+        print("=" * 50)
+
+        input("\nPress ENTER to close...")
+
+
+if __name__ == "__main__":
+    main()

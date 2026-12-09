@@ -11,6 +11,7 @@ Usage:
     python check_cid.py 8071 8072 8073
 """
 
+from logo_update import pause_for_enter, read_multiline_cid_input
 import sys
 import math
 
@@ -33,6 +34,8 @@ from main import (
     find_select_with_option_text,
     find_duration_type_selects,
     find_input_near_text_generic,
+    ensure_debug_chrome,
+    CHROME_DEBUG_URL,
 )
 
 
@@ -376,17 +379,34 @@ def check_course(page, course_id):
     r.print(course_id)
 
 
-def main():
+def main(course_ids=None):
 
-    course_ids = [arg.strip() for arg in sys.argv[1:] if arg.strip()]
+    interactive = course_ids is None and len(sys.argv) <= 1
+
+    if course_ids is None:
+        course_ids = [arg.strip() for arg in sys.argv[1:] if arg.strip()]
+
+    if not course_ids and interactive:
+        print("\n========================================")
+        print("SIMPLEX CID CHECKER (READ-ONLY)")
+        print("========================================")
+        course_ids = read_multiline_cid_input(
+            "\nEnter CID(s) separated by comma, space, or new lines "
+            "(e.g. 8071, 8072).\n"
+            "Press ENTER on a blank line when done:"
+        )
 
     if not course_ids or not all(cid.isdigit() for cid in course_ids):
         print("Usage: python check_cid.py <courseId> [<courseId> ...]")
+        if interactive:
+            pause_for_enter()
+            return
         sys.exit(1)
 
     with sync_playwright() as p:
 
-        browser = p.chromium.connect_over_cdp("http://127.0.0.1:9222")
+        ensure_debug_chrome()
+        browser = p.chromium.connect_over_cdp(CHROME_DEBUG_URL)
         page = browser.contexts[0].new_page()
 
         try:
@@ -394,6 +414,9 @@ def main():
                 check_course(page, course_id)
         finally:
             page.close()
+
+    if interactive:
+        pause_for_enter()
 
 
 if __name__ == "__main__":
